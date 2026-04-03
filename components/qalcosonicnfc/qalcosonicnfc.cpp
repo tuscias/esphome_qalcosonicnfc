@@ -272,6 +272,15 @@ void QalcosonicNfc::update() {
 }
 
 void QalcosonicNfc::publishSensors() {
+    // M-BUS DIF data length table, indexed by the lower nibble of the DIF byte.
+    // The nibble encodes the data type, not a raw byte count — BCD types in
+    // particular (0x09–0x0E) do NOT map 1:1 to their nibble value.
+    //   0x00=no data, 0x01=int8, 0x02=int16, 0x03=int24, 0x04=int32/float32,
+    //   0x05=float32, 0x06=int48, 0x07=int64, 0x08=selection(0),
+    //   0x09=BCD-2digit(1), 0x0A=BCD-4digit(2), 0x0B=BCD-6digit(3),
+    //   0x0C=BCD-8digit(4), 0x0D=variable(0*), 0x0E=BCD-12digit(6), 0x0F=special(0)
+    static const uint8_t DIF_DATA_LEN[16] = {0, 1, 2, 3, 4, 4, 6, 8, 0, 1, 2, 3, 4, 0, 6, 0};
+
     // Generate the final measurements from the returned buffer
     for (uint8_t *buf = this->readBuffer + 20; buf < this->readBuffer + responseLength;)
     {
@@ -281,58 +290,61 @@ void QalcosonicNfc::publishSensors() {
         uint8_t vife = vif & 0x80 ? *buf++ : 0;
         while (buf[-1] & 0x80) buf++; // skip further VIF extension bytes (we need only the first one)
         ESP_LOGD(TAG, "DIF:%02x VIF:%02x VIFE:%02x", dif, vif, vife);
+
+        uint8_t data_size = DIF_DATA_LEN[dif & 0x0f];
+
         switch (vif << 8 | vife) 
         {
             case 0x1300:
-                {
+                if (data_size == 4) {
                     int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "Water Usage: %iL / %1.3fm3", waterUsage, waterUsage/1000.0f);
                     this->water_usage_sensor_->publish_state(waterUsage/1000.0f);
-                    break;
                 }
+                break;
 
             case 0x933b:
-                {
+                if (data_size == 4) {
                     int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "Water Usage (Only Positive): %iL / %1.3fm3", waterUsage, waterUsage/1000.0f);
                     this->water_usage_positive_sensor_->publish_state(waterUsage/1000.0f);
-                    break;
                 }
+                break;
 
             case 0x933c:
-                {
+                if (data_size == 4) {
                     int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "Water Usage (Only Negative): %iL / %1.3fm3", waterUsage, waterUsage/1000.0f);
                     this->water_usage_negative_sensor_->publish_state(waterUsage/1000.0f);
-                    break;
                 }
+                break;
 
             case 0x3b00:
-                {
+                if (data_size == 2) {
                     int16_t waterFlow = int16_t(buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "Water Flow: %iL / %1.3fm3", waterFlow, waterFlow/1000.0f);
                     this->water_flow_sensor_->publish_state(waterFlow/1000.0f);
-                    break;
                 }
+                break;
 
             case 0x5900:
-                {
+                if (data_size == 2) {
                     int16_t flowTemperature = int16_t(buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "Water Temperature: %2.2f°C", flowTemperature/100.0f);
                     this->water_temperature_sensor_->publish_state(flowTemperature/100.0f);
-                    break;
                 }
+                break;
 
             case 0x6600:
-                {
+                if (data_size == 2) {
                     int16_t externalTemperature = int16_t(buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "External Temperature: %2.1f°C", externalTemperature/10.0f);
                     this->external_temperature_sensor_->publish_state(externalTemperature/10.0f);
-                    break;
                 }
+                break;
 
             case 0x6d00:
-                {
+                if (data_size == 4) {
                     int32_t minute = buf[0] & 0x3F;
                     int32_t hour = buf[1] & 0x1F;
                     int32_t day = buf[2] & 0x1F;
@@ -342,19 +354,18 @@ void QalcosonicNfc::publishSensors() {
                     char str_timepoint[17];  // e. g. 2025-12-18 21:33
                     snprintf(str_timepoint, sizeof(str_timepoint), "%04u-%02u-%02u %02u:%02u", year, month, day, hour, minute);
                     this->timepoint_sensor_->publish_state(str_timepoint);
-                    break;
                 }
+                break;
 
             case 0xfd74:
-                {
+                if (data_size == 1) {
                     uint8_t batteryPercentage = buf[0];
                     ESP_LOGI(TAG, "Battery Percentage: %u", batteryPercentage);
                     this->battery_level_sensor_->publish_state(batteryPercentage);
-                    break;
                 }
+                break;
         }
 
-        uint8_t data_size = dif & 0x0f;
         buf += data_size;
     }
     
