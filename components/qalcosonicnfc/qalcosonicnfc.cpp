@@ -438,8 +438,13 @@ void QalcosonicNfc::publishSensors() {
             break;
         }
 
+        // Each case below only publishes when the DIF-encoded data_size matches
+        // the width it reads from buf[]; otherwise the read would spill into
+        // the next record and publish a bogus value. (Local guard from
+        // b7a0afa, re-applied on top of upstream's DIF length decoder.)
         switch (vif << 8 | vife) {
             case 0x1300: {
+                if (data_size != 4) break;
                 int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                 ESP_LOGI(TAG, "Water Usage: %iL / %1.3fm³", waterUsage, waterUsage/1000.0f);
                 if(this->water_usage_sensor_) this->water_usage_sensor_->publish_state(waterUsage/1000.0f);
@@ -447,6 +452,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0x933b: {
+                if (data_size != 4) break;
                 int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                 ESP_LOGI(TAG, "Water Usage (Only Positive): %iL / %1.3fm³", waterUsage, waterUsage/1000.0f);
                 if(this->water_usage_positive_sensor_) this->water_usage_positive_sensor_->publish_state(waterUsage/1000.0f);
@@ -454,6 +460,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0x933c: {
+                if (data_size != 4) break;
                 int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                 ESP_LOGI(TAG, "Water Usage (Only Negative): %iL / %1.3fm³", waterUsage, waterUsage/1000.0f);
                 if(this->water_usage_negative_sensor_) this->water_usage_negative_sensor_->publish_state(waterUsage/1000.0f);
@@ -461,6 +468,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0x3b00: {
+                if (data_size != 2) break;
                 int16_t waterFlow = int16_t(buf[1] << 8 | buf[0]);
                 ESP_LOGI(TAG, "Water Flow: %iL / %1.3fm³", waterFlow, waterFlow/1000.0f);
                 if (this->water_flow_sensor_) this->water_flow_sensor_->publish_state(waterFlow/1000.0f);
@@ -468,6 +476,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0x5900: {
+                if (data_size != 2) break;
                 int16_t flowTemperature = int16_t(buf[1] << 8 | buf[0]);
                 ESP_LOGI(TAG, "Water Temperature: %2.1f°C", flowTemperature/100.0f);
                 if (this->water_temperature_sensor_) this->water_temperature_sensor_->publish_state(flowTemperature/100.0f);
@@ -475,6 +484,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0x6600: {
+                if (data_size != 2) break;
                 int16_t externalTemperature = int16_t(buf[1] << 8 | buf[0]);
                 ESP_LOGI(TAG, "External Temperature: %2.1f°C", externalTemperature/10.0f);
                 if (this->external_temperature_sensor_) this->external_temperature_sensor_->publish_state(externalTemperature/10.0f);
@@ -482,6 +492,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0x6d00: {
+                if (data_size != 4) break;
                 int32_t minute = buf[0] & 0x3F;
                 int32_t hour = buf[1] & 0x1F;
                 int32_t day = buf[2] & 0x1F;
@@ -519,6 +530,7 @@ void QalcosonicNfc::publishSensors() {
             }
 
             case 0xfd74: {
+                if (data_size != 1) break;
                 uint8_t batteryPercentage = buf[0];
                 ESP_LOGI(TAG, "Battery Percentage: %u%%", batteryPercentage);
                 if(this->battery_level_sensor_) this->battery_level_sensor_->publish_state(batteryPercentage);
@@ -527,6 +539,7 @@ void QalcosonicNfc::publishSensors() {
 
             case 0x7800:
                 {
+                    if (data_size != 4) break;
                     uint32_t serialNumber = 0;
                     // serial numbers are usually sent as 4-byte BCD (DIF = 0x0C)
                     if ((dif & 0x0F) == 0x0C) { 
@@ -547,6 +560,7 @@ void QalcosonicNfc::publishSensors() {
 
             case 0xfd17:
                 {
+                    if (data_size != 4) break;
                     // This should be the correct byte order the way I understand the M-Bus and Qalcosonic W1 documentation.
                     // I don't have any errors on my meter, so I can't test it.
                     // The byte order should correspond to the four error digits on the meter's display.
@@ -577,6 +591,7 @@ void QalcosonicNfc::publishSensors() {
 
             case 0x2400:
                 {
+                    if (data_size != 4) break;
                     uint32_t operatingTimeSec = uint32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "Operating Time: %u seconds (%.1f days)", operatingTimeSec, operatingTimeSec / 86400.0f);
                     if(this->operating_time_sensor_) this->operating_time_sensor_->publish_state(operatingTimeSec);
@@ -585,6 +600,7 @@ void QalcosonicNfc::publishSensors() {
 
             case 0x2000:
                 {
+                    if (data_size != 4) break;
                     uint32_t onTimeSec = uint32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
                     ESP_LOGI(TAG, "On Time: %u seconds (%.1f days)", onTimeSec, onTimeSec / 86400.0f);
                     if(this->on_time_sensor_) this->on_time_sensor_->publish_state(onTimeSec);
