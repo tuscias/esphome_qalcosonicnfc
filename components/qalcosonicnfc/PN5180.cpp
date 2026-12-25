@@ -85,9 +85,20 @@ void PN5180::begin() {
   SPIDevice_->set_data_rate(spi::DATA_RATE_2MHZ);// Max is 7MHz
   SPIDevice_->set_mode(spi::MODE0);
   
-  this->SPIComponent_->setup();
+  // Use call() instead of setup(): since ESPHome 2026.12, SPIComponent::register_device()
+  // rejects devices whose parent component is not in SETUP/LOOP state
+  // (Component::is_ready()). This SPIComponent is created manually and never goes
+  // through Application::setup(), so call() performs the CONSTRUCTION -> SETUP
+  // transition and then runs setup() (SPI bus init). Calling setup() directly
+  // left the state at CONSTRUCTION, register_device() handed out the dummy
+  // delegate ("SPI device not set up, or its bus failed"), and no SPI bytes
+  // were ever transferred to the PN5180.
+  this->SPIComponent_->call();
   this->SPIComponent_->dump_config();
   this->SPIDevice_->spi_setup();
+  if (!this->SPIDevice_->spi_is_ready()) {
+    ESP_LOGE(TAG, "SPI device not ready after setup (parent SPIComponent state/bus init failed?)");
+  }
 }
 
 void PN5180::end() {
