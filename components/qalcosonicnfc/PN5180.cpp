@@ -482,9 +482,9 @@ bool PN5180::reset() {
   this->RST_->digital_write(LOW); // at least 10us required
   delay(1);
   this->RST_->digital_write(HIGH); // Table 138: 2.5ms to ramp up required
-  delay(3);
+  delay(10);
 
-  if (!waitForIRQState(10, IDLE_IRQ_STAT)) { ESP_LOGE(TAG, "Reset failed"); return false; }
+  if (!waitForIRQState(100, IDLE_IRQ_STAT)) { ESP_LOGE(TAG, "Reset failed"); return false; }
 
   clearIRQStatus(0xffffffff); // clear all flags
   

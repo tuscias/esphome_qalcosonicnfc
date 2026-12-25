@@ -158,7 +158,15 @@ void QalcosonicNfc::setup() {
     
     this->nfc_->begin();
     if (!this->nfc_->reset()) {
-        mark_failed(LOG_STR("No communication to PN5180"));
+        // Do not mark_failed here: setup() runs before the API/logger subscribers
+        // attach, so a transient failure (e.g. PN5180 supply still ramping at
+        // power-on) would be both invisible in the log and unrecoverable until
+        // reboot. Defer to update(), which retries reset() every cycle (and on
+        // demand via the Force Sensor Update button) with logs streaming live.
+        ESP_LOGE(TAG, "No communication to PN5180 during setup (BUSY=%d, RST=%d); will retry in update()",
+                 this->BUSY_->digital_read(), this->RST_->digital_read());
+        this->errorFlag = true;
+        this->status_set_error();
         return;
     }
     
@@ -167,10 +175,11 @@ void QalcosonicNfc::setup() {
     this->nfc_->readEEprom(PRODUCT_VERSION, productVersion, sizeof(productVersion));
     ESP_LOGI(TAG, "Product Version: %u.%u", productVersion[1], productVersion[0]);
     if (0xff == productVersion[1]) { // if product version 255, the initialization failed
-        ESP_LOGE(TAG, "Initialization failed! Marking as failed");
-        //delay(1000);
-        //esp_restart();
-        mark_failed(LOG_STR("Incorrect PN5180 product version"));
+        ESP_LOGE(TAG, "Incorrect PN5180 product version during setup (BUSY=%d, RST=%d); will retry in update()",
+                 this->BUSY_->digital_read(), this->RST_->digital_read());
+        this->errorFlag = true;
+        this->status_set_error();
+        return;
     }
     
     uint8_t firmwareVersion[2];
@@ -189,12 +198,10 @@ void QalcosonicNfc::loop() {
 void QalcosonicNfc::update() {
   ESP_LOGD(TAG, "Update cycle has been started");
   
-  if (!this->nfc_->setupRF()) {
-    this->handleReadoutFailed();
-    return;
-  }
-  
   if (this->errorFlag) {
+    // Reset before setupRF: if the PN5180 is not communicating (e.g. setup()
+    // could not reach it at boot), setupRF() would fail on a dead chip and the
+    // reset-retry below would never be reached.
     ESP_LOGD(TAG, "Previous cycle failed. Trying to reset PN5180...");
     uint32_t irqStatus = this->nfc_->getIRQStatus();
     this->nfc_->printIRQStatus(irqStatus);
@@ -202,21 +209,20 @@ void QalcosonicNfc::update() {
     if (0 == (RX_SOF_DET_IRQ_STAT & irqStatus)) {
       ESP_LOGI(TAG, "*** Water meter not found or did not reply!");
     }
-    
+
     if (!this->nfc_->reset()) {
-      this->handleReadoutFailed();
-      return;
-    }
-    if (!this->nfc_->setupRF()) {
       this->handleReadoutFailed();
       return;
     }
 
     this->errorFlag = false;
   }
-  else {
-      this->status_clear_error();
+
+  if (!this->nfc_->setupRF()) {
+    this->handleReadoutFailed();
+    return;
   }
+  this->status_clear_error();
   
   App.feed_wdt();
   ESP_LOGI(TAG, "Scanning for water meter...");
