@@ -19,6 +19,7 @@
 //
 
 //#include <Arduino.h>
+#include <inttypes.h>
 #include <driver/gpio.h>
 #include "esphome/core/log.h"
 #include "PN5180.h"
@@ -182,7 +183,7 @@ bool PN5180::readRegister(uint8_t reg, uint32_t *value) {
       ESP_LOGE(TAG, "Reading register %02X failed", reg);
       return false;
   }
-  ESP_LOGD(TAG, "Register value=%02X", *value);
+  ESP_LOGD(TAG, "Register value=%02" PRIx32, *value);
 
   return true;
 }
@@ -510,7 +511,7 @@ uint32_t PN5180::getIRQStatus() {
 }
 
 bool PN5180::clearIRQStatus(uint32_t irqMask) {
-  ESP_LOGD(TAG, "Clear IRQ-Status with mask=0x%02X:", irqMask);
+  ESP_LOGD(TAG, "Clear IRQ-Status with mask=0x%02" PRIx32 ":", irqMask);
 
   return writeRegister(IRQ_CLEAR, irqMask);
 }
@@ -538,7 +539,7 @@ void PN5180::printIRQStatus(uint32_t irqStatus) {
   if (irqStatus & (1<<18)) readableIRQStatus += "HV_ERROR ";
   if (irqStatus & (1<<19)) readableIRQStatus += "LPCD ";
   
-  ESP_LOGD(TAG, "IRQ-Status 0x%08X: [%s]", irqStatus, readableIRQStatus.c_str());
+  ESP_LOGD(TAG, "IRQ-Status 0x%08" PRIx32 ": [%s]", irqStatus, readableIRQStatus.c_str());
 }
 
 
