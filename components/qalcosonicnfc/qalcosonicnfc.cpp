@@ -18,6 +18,7 @@
 //
 #include "esphome/core/defines.h"
 #include "esphome/core/log.h"
+#include "esphome/core/application.h"
 #include "qalcosonicnfc.h"
 #include "PN5180ISO15693.h"
 #include "PN5180Debug.h"
@@ -157,7 +158,7 @@ void QalcosonicNfc::setup() {
     
     this->nfc_->begin();
     if (!this->nfc_->reset()) {
-        mark_failed("No communication to PN5180");
+        mark_failed(LOG_STR("No communication to PN5180"));
         return;
     }
     
@@ -169,7 +170,7 @@ void QalcosonicNfc::setup() {
         ESP_LOGE(TAG, "Initialization failed! Marking as failed");
         //delay(1000);
         //esp_restart();
-        mark_failed("Incorrect PN5180 product version");
+        mark_failed(LOG_STR("Incorrect PN5180 product version"));
     }
     
     uint8_t firmwareVersion[2];
@@ -188,11 +189,13 @@ void QalcosonicNfc::loop() {
 void QalcosonicNfc::update() {
   ESP_LOGD(TAG, "Update cycle has been started");
   
-  if (!this->nfc_->setupRF()) return;
+  if (!this->nfc_->setupRF()) {
+    this->handleReadoutFailed();
+    return;
+  }
   
   if (this->errorFlag) {
-    this->errorCount++;
-    ESP_LOGD(TAG, "Error flag is set. Consecutive errors: %u", this->errorCount);
+    ESP_LOGD(TAG, "Previous cycle failed. Trying to reset PN5180...");
     uint32_t irqStatus = this->nfc_->getIRQStatus();
     this->nfc_->printIRQStatus(irqStatus);
 
@@ -200,23 +203,27 @@ void QalcosonicNfc::update() {
       ESP_LOGI(TAG, "*** Water meter not found or did not reply!");
     }
     
-    if (this->errorCount > 5) publishSensorsAsFailed();
-    
-    if (!this->nfc_->reset()) return;
-    if (!this->nfc_->setupRF()) return;
+    if (!this->nfc_->reset()) {
+      this->handleReadoutFailed();
+      return;
+    }
+    if (!this->nfc_->setupRF()) {
+      this->handleReadoutFailed();
+      return;
+    }
 
     this->errorFlag = false;
   }
   else {
-      this->errorCount = 0;
       this->status_clear_error();
   }
   
+  App.feed_wdt();
   ESP_LOGI(TAG, "Scanning for water meter...");
   ISO15693ErrorCode rc = this->nfc_->getInventory(this->meterUid);
   if (ISO15693_EC_OK != rc) {
     ESP_LOGE(TAG, "Error in getInventory: %s", this->nfc_->ISO15693ErrorCodeToStr(rc));
-    this->errorFlag = true;
+    this->handleReadoutFailed();
     this->nfc_->setRF_off();
     return;
   }
@@ -227,18 +234,22 @@ void QalcosonicNfc::update() {
   // If pin V_EH is actually connected to anything has not been verified
   // At least this should save energy consumed by the ST25 chip itself
   if(!this->st25ReadDynConfig(ST25_EH_CTRL_DYN)) {
+    this->handleReadoutFailed();
     this->nfc_->setRF_off();
     return;
   }
   if(~this->readBuffer[1] & ST25_EH_EN || ~this->readBuffer[1] & ST25_EH_ON || ~this->readBuffer[1] & ST25_FIELD_ON || ~this->readBuffer[1] & ST25_VCC_ON) {
       ESP_LOGE(TAG, "ST25: Energy harvesting is disabled or not available!");
       ESP_LOGE(TAG, "ST25: EH_EN=%u, EH_ON=%u, FIELD_ON=%u, VCC_ON=%u", this->readBuffer[1] & ST25_EH_EN, (this->readBuffer[1] & ST25_EH_ON) >> 1, (readBuffer[1] & ST25_FIELD_ON) >> 2, (this->readBuffer[1] & ST25_VCC_ON) >> 3);
+      this->handleReadoutFailed();
       this->nfc_->setRF_off();
       return;
   }
   ESP_LOGD(TAG, "ST25: Energy harvesting state: EH_EN=%u, EH_ON=%u, FIELD_ON=%u, VCC_ON=%u", this->readBuffer[1] & ST25_EH_EN, (this->readBuffer[1] & ST25_EH_ON) >> 1, (readBuffer[1] & ST25_FIELD_ON) >> 2, (this->readBuffer[1] & ST25_VCC_ON) >> 3);
   
+  App.feed_wdt();
   if(!this->st25MailboxEnable()) {
+      this->handleReadoutFailed();
       this->nfc_->setRF_off();
       return;
   }
@@ -248,137 +259,384 @@ void QalcosonicNfc::update() {
    uint8_t commandResetApp[] = {0x10, 0x40, 0xFE};
    uint8_t commandGetData1[] = {0x10, 0x7B, 0xFE};
    
+   App.feed_wdt();
    if(!issueMeterCommand(commandResetApp, sizeof(commandResetApp)/sizeof(commandResetApp[0]))) {
+      this->handleReadoutFailed();
       this->nfc_->setRF_off();
       return;
     }
+   App.feed_wdt();
    if(!issueMeterCommand(commandGetData1, sizeof(commandGetData1)/sizeof(commandGetData1[0]))) {
+      this->handleReadoutFailed();
       this->nfc_->setRF_off();
       return;
     }
    
    if(!this->validateMbusFrame()) {
+      this->handleReadoutFailed();
       this->nfc_->setRF_off();
       return;
     }
    
+   this->errorCount = 0;
+   if(this->consecutive_errors_sensor_) this->consecutive_errors_sensor_->publish_state(0);
    this->publishSensors();
    
   
   this->nfc_->setRF_off();
-  this->nfc_->printIRQStatus(this->nfc_->getIRQStatus());
   
   ESP_LOGD(TAG, "Update cycle finished");
 }
 
 void QalcosonicNfc::publishSensors() {
-    // M-BUS DIF data length table, indexed by the lower nibble of the DIF byte.
-    // The nibble encodes the data type, not a raw byte count — BCD types in
-    // particular (0x09–0x0E) do NOT map 1:1 to their nibble value.
-    //   0x00=no data, 0x01=int8, 0x02=int16, 0x03=int24, 0x04=int32/float32,
-    //   0x05=float32, 0x06=int48, 0x07=int64, 0x08=selection(0),
-    //   0x09=BCD-2digit(1), 0x0A=BCD-4digit(2), 0x0B=BCD-6digit(3),
-    //   0x0C=BCD-8digit(4), 0x0D=variable(0*), 0x0E=BCD-12digit(6), 0x0F=special(0)
-    static const uint8_t DIF_DATA_LEN[16] = {0, 1, 2, 3, 4, 4, 6, 8, 0, 1, 2, 3, 4, 0, 6, 0};
+    if (responseLength < 10) {
+        ESP_LOGE(TAG, "Frame too short");
+        return;
+    }
 
-    // Generate the final measurements from the returned buffer
-    for (uint8_t *buf = this->readBuffer + 20; buf < this->readBuffer + responseLength;)
-    {
-        uint32_t dif = *buf++;
-        while (buf[-1] & 0x80) buf++; // skip all DIF extension bytes
+    // start frame
+    int start_idx = -1;
+    for (int i = 0; i <= responseLength - 6; i++) {
+        if (readBuffer[i] == 0x68 && 
+            readBuffer[i + 3] == 0x68 && 
+            readBuffer[i + 1] == readBuffer[i + 2]) {
+            start_idx = i;
+            break;
+        }
+    }
+    if (start_idx == -1) {
+        ESP_LOGE(TAG, "Valid M-Bus frame not found (missing 0x68 L L 0x68 pattern)");
+        return;
+    }
+
+    uint8_t l_field = readBuffer[start_idx + 1];
+
+    // check length based on start frame
+    int total_frame_length = 4 + l_field + 2;
+    if (start_idx + total_frame_length > responseLength) {
+        ESP_LOGE(TAG, "Incomplete M-Bus frame (L-field: %d, buffer size: %d)", l_field, responseLength);
+        return;
+    }
+
+    // checksum check
+    uint8_t calculated_cs = 0;
+    for (int i = start_idx + 4; i < start_idx + 4 + l_field; i++) {
+        calculated_cs += readBuffer[i];
+    }
+    uint8_t received_cs = readBuffer[start_idx + 4 + l_field];
+    uint8_t stop_byte = readBuffer[start_idx + 4 + l_field + 1];
+    if (calculated_cs != received_cs) {
+        ESP_LOGE(TAG, "M-Bus Checksum failed (calculated: %02x, received: %02x)", calculated_cs, received_cs);
+        return;
+    } else {
+        ESP_LOGD(TAG, "M-Bus Checksum OK (calculated: %02x, received: %02x)", calculated_cs, received_cs);
+    }
+
+    if (stop_byte != 0x16) {
+        ESP_LOGE(TAG, "M-Bus Stop byte missing, found: %02x", stop_byte);
+        return;
+    }
+
+    uint8_t ci_field = readBuffer[start_idx + 6];
+    int payload_offset = start_idx + 7; 
+
+    if (ci_field == 0x72 || ci_field == 0x7A) {
+        payload_offset += 12;
+    }
+
+    // get id number from header
+    uint32_t id_number = (readBuffer[start_idx + 10] >> 4) * 10000000 + (readBuffer[start_idx + 10] & 0x0F) * 1000000 +
+                         (readBuffer[start_idx + 9] >> 4) * 100000 + (readBuffer[start_idx + 9] & 0x0F) * 10000 +
+                         (readBuffer[start_idx + 8] >> 4) * 1000 + (readBuffer[start_idx + 8] & 0x0F) * 100 +
+                         (readBuffer[start_idx + 7] >> 4) * 10 + (readBuffer[start_idx + 7] & 0x0F);
+    char str_id_number[9];
+    snprintf(str_id_number, sizeof(str_id_number), "%08u", id_number);
+    ESP_LOGI(TAG, "ID Number: %s", str_id_number);
+    if(this->meter_id_sensor_) this->meter_id_sensor_->publish_state(str_id_number);
+
+    // the data is only available for certain CI-Field codes (see M-Bus documentation 6.2 & 6.3)
+    if (ci_field == 0x72 || ci_field == 0x7A) {
+        // get manufacturer id
+        uint16_t man_id = readBuffer[start_idx + 12] << 8 | readBuffer[start_idx + 11];
+        char8_t char_1 = (man_id & 0xFC00) / (32 * 32) + 64;
+        char8_t char_2 = (man_id & 0x3E0) / 32 + 64;
+        char8_t char_3 = (man_id & 0x1F) + 64;
+        char str_man_id[4];
+        snprintf(str_man_id, sizeof(str_man_id), "%c%c%c", char_1, char_2, char_3);
+        ESP_LOGI(TAG, "Manufacturer Id: %s", str_man_id);
+        if(this->manufacturer_id_sensor_) this->manufacturer_id_sensor_->publish_state(str_man_id);
+
+        // meter version
+        u_int8_t meter_version = readBuffer[start_idx + 13];
+        char meter_version_str[4];
+        snprintf(meter_version_str, sizeof(meter_version_str), "%u", meter_version);
+        ESP_LOGI(TAG, "Meter version: %s", meter_version_str);
+        if(this->meter_version_sensor_) this->meter_version_sensor_->publish_state(meter_version_str);
+    }
+
+    uint8_t *buf = this->readBuffer + payload_offset;
+    uint8_t *end_buf = this->readBuffer + start_idx + 4 + l_field;
+
+    while (buf < end_buf) {
+        uint8_t dif = *buf++;
+
+        // end of user data
+        if (dif == 0x0F || dif == 0x1F) {
+            break;
+        }
+
+        // skip DIF extensions
+        while ((buf[-1] & 0x80) && buf < end_buf) {
+            buf++; 
+        }
+        
+        if (buf >= end_buf) break;
+
         uint8_t vif = *buf++;
-        uint8_t vife = vif & 0x80 ? *buf++ : 0;
-        while (buf[-1] & 0x80) buf++; // skip further VIF extension bytes (we need only the first one)
+        uint8_t vife = 0;
+
+        if (vif & 0x80) {
+            if (buf >= end_buf) break;
+            vife = *buf++;
+        }
+
+        // skip further VIF extensions
+        while ((buf[-1] & 0x80) && buf < end_buf) {
+            buf++; 
+        }
+
         ESP_LOGD(TAG, "DIF:%02x VIF:%02x VIFE:%02x", dif, vif, vife);
 
-        uint8_t data_size = DIF_DATA_LEN[dif & 0x0f];
+        // calculate data size
+        uint8_t data_length_type = dif & 0x0F;
+        uint8_t data_size = 0;
+        switch (data_length_type) {
+            case 0x00: data_size = 0; break; // No data
+            case 0x01: data_size = 1; break; // 8-bit integer
+            case 0x02: data_size = 2; break; // 16-bit integer
+            case 0x03: data_size = 3; break; // 24-bit integer
+            case 0x04: data_size = 4; break; // 32-bit integer
+            case 0x05: data_size = 4; break; // 32-bit real
+            case 0x06: data_size = 6; break; // 48-bit integer
+            case 0x07: data_size = 8; break; // 64-bit integer
+            case 0x08: data_size = 0; break; // Selection for Readout
+            case 0x09: data_size = 1; break; // 2 digit BCD
+            case 0x0A: data_size = 2; break; // 4 digit BCD
+            case 0x0B: data_size = 3; break; // 6 digit BCD
+            case 0x0C: data_size = 4; break; // 8 digit BCD
+            case 0x0D:
+                // variable length data; the first byte of data dictates the length of the string
+                data_size = (buf < end_buf) ? (*buf + 1) : 0; 
+                break; 
+            case 0x0E: data_size = 6; break; // 12 digit BCD
+            case 0x0F: data_size = 0; break; // Special Functions
+        }
 
-        switch (vif << 8 | vife) 
-        {
-            case 0x1300:
-                if (data_size == 4) {
-                    int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
-                    ESP_LOGI(TAG, "Water Usage: %iL / %1.3fm3", waterUsage, waterUsage/1000.0f);
-                    this->water_usage_sensor_->publish_state(waterUsage/1000.0f);
-                }
+        // Bounds check before reading memory block
+        if (buf + data_size > end_buf) {
+            ESP_LOGW(TAG, "Data record exceeds frame payload limits");
+            break;
+        }
+
+        switch (vif << 8 | vife) {
+            case 0x1300: {
+                int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
+                ESP_LOGI(TAG, "Water Usage: %iL / %1.3fm³", waterUsage, waterUsage/1000.0f);
+                if(this->water_usage_sensor_) this->water_usage_sensor_->publish_state(waterUsage/1000.0f);
                 break;
+            }
 
-            case 0x933b:
-                if (data_size == 4) {
-                    int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
-                    ESP_LOGI(TAG, "Water Usage (Only Positive): %iL / %1.3fm3", waterUsage, waterUsage/1000.0f);
-                    this->water_usage_positive_sensor_->publish_state(waterUsage/1000.0f);
-                }
+            case 0x933b: {
+                int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
+                ESP_LOGI(TAG, "Water Usage (Only Positive): %iL / %1.3fm³", waterUsage, waterUsage/1000.0f);
+                if(this->water_usage_positive_sensor_) this->water_usage_positive_sensor_->publish_state(waterUsage/1000.0f);
                 break;
+            }
 
-            case 0x933c:
-                if (data_size == 4) {
-                    int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
-                    ESP_LOGI(TAG, "Water Usage (Only Negative): %iL / %1.3fm3", waterUsage, waterUsage/1000.0f);
-                    this->water_usage_negative_sensor_->publish_state(waterUsage/1000.0f);
-                }
+            case 0x933c: {
+                int32_t waterUsage = int32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
+                ESP_LOGI(TAG, "Water Usage (Only Negative): %iL / %1.3fm³", waterUsage, waterUsage/1000.0f);
+                if(this->water_usage_negative_sensor_) this->water_usage_negative_sensor_->publish_state(waterUsage/1000.0f);
                 break;
+            }
 
-            case 0x3b00:
-                if (data_size == 2) {
-                    int16_t waterFlow = int16_t(buf[1] << 8 | buf[0]);
-                    ESP_LOGI(TAG, "Water Flow: %iL / %1.3fm3", waterFlow, waterFlow/1000.0f);
-                    this->water_flow_sensor_->publish_state(waterFlow/1000.0f);
-                }
+            case 0x3b00: {
+                int16_t waterFlow = int16_t(buf[1] << 8 | buf[0]);
+                ESP_LOGI(TAG, "Water Flow: %iL / %1.3fm³", waterFlow, waterFlow/1000.0f);
+                if (this->water_flow_sensor_) this->water_flow_sensor_->publish_state(waterFlow/1000.0f);
                 break;
+            }
 
-            case 0x5900:
-                if (data_size == 2) {
-                    int16_t flowTemperature = int16_t(buf[1] << 8 | buf[0]);
-                    ESP_LOGI(TAG, "Water Temperature: %2.2f°C", flowTemperature/100.0f);
-                    this->water_temperature_sensor_->publish_state(flowTemperature/100.0f);
-                }
+            case 0x5900: {
+                int16_t flowTemperature = int16_t(buf[1] << 8 | buf[0]);
+                ESP_LOGI(TAG, "Water Temperature: %2.1f°C", flowTemperature/100.0f);
+                if (this->water_temperature_sensor_) this->water_temperature_sensor_->publish_state(flowTemperature/100.0f);
                 break;
+            }
 
-            case 0x6600:
-                if (data_size == 2) {
-                    int16_t externalTemperature = int16_t(buf[1] << 8 | buf[0]);
-                    ESP_LOGI(TAG, "External Temperature: %2.1f°C", externalTemperature/10.0f);
-                    this->external_temperature_sensor_->publish_state(externalTemperature/10.0f);
-                }
+            case 0x6600: {
+                int16_t externalTemperature = int16_t(buf[1] << 8 | buf[0]);
+                ESP_LOGI(TAG, "External Temperature: %2.1f°C", externalTemperature/10.0f);
+                if (this->external_temperature_sensor_) this->external_temperature_sensor_->publish_state(externalTemperature/10.0f);
                 break;
+            }
 
-            case 0x6d00:
-                if (data_size == 4) {
-                    int32_t minute = buf[0] & 0x3F;
-                    int32_t hour = buf[1] & 0x1F;
-                    int32_t day = buf[2] & 0x1F;
-                    int32_t month = buf[3] & 0x0F;
-                    int32_t year = (buf[2] >> 5 | (buf[3] >> 1) & 0xF8) + 2000;
-                    ESP_LOGI(TAG, "Timepoint: %04u-%02u-%02u %02u:%02u", year, month, day, hour, minute);
-                    char str_timepoint[17];  // e. g. 2025-12-18 21:33
+            case 0x6d00: {
+                int32_t minute = buf[0] & 0x3F;
+                int32_t hour = buf[1] & 0x1F;
+                int32_t day = buf[2] & 0x1F;
+                int32_t month = buf[3] & 0x0F;
+                int32_t year = (buf[2] >> 5 | (buf[3] >> 1) & 0xF8) + 2000;
+                char str_timepoint[32];
+                if (!this->timezone_.empty()) {
+                    setenv("TZ", this->timezone_.c_str(), 1);
+                    tzset();
+                    ESP_LOGI(TAG, "using timezone %s", this->timezone_.c_str());
+                    struct tm timeinfo = {};
+                    timeinfo.tm_year = year - 1900;
+                    timeinfo.tm_mon = month - 1;
+                    timeinfo.tm_mday = day;
+                    timeinfo.tm_hour = hour;
+                    timeinfo.tm_min = minute;
+                    timeinfo.tm_sec = 0;
+                    timeinfo.tm_isdst = 0;
+                    mktime(&timeinfo);
+                    strftime(str_timepoint, sizeof(str_timepoint), "%Y-%m-%dT%H:%M:%S%z", &timeinfo);
+                } else {
+                    // fallback if timezone is not set
                     snprintf(str_timepoint, sizeof(str_timepoint), "%04u-%02u-%02u %02u:%02u", year, month, day, hour, minute);
-                    this->timepoint_sensor_->publish_state(str_timepoint);
                 }
-                break;
+                ESP_LOGI(TAG, "Timepoint: %s", str_timepoint);
+                if(this->timepoint_sensor_) this->timepoint_sensor_->publish_state(str_timepoint);
 
-            case 0xfd74:
-                if (data_size == 1) {
-                    uint8_t batteryPercentage = buf[0];
-                    ESP_LOGI(TAG, "Battery Percentage: %u", batteryPercentage);
-                    this->battery_level_sensor_->publish_state(batteryPercentage);
-                }
+                // publish the timepoint string as raw data without any date math
+                // may be offset from the current time by one hour because the meter does not switch to/from DST
+                char str_timepoint_raw[17];
+                snprintf(str_timepoint_raw, sizeof(str_timepoint_raw), "%04u-%02u-%02u %02u:%02u", year, month, day, hour, minute);
+                ESP_LOGI(TAG, "Timepoint raw: %s", str_timepoint_raw);
+                if(this->timepoint_sensor_raw_) this->timepoint_sensor_raw_->publish_state(str_timepoint_raw);
                 break;
+            }
+
+            case 0xfd74: {
+                uint8_t batteryPercentage = buf[0];
+                ESP_LOGI(TAG, "Battery Percentage: %u%%", batteryPercentage);
+                if(this->battery_level_sensor_) this->battery_level_sensor_->publish_state(batteryPercentage);
+                break;
+            }
+
+            case 0x7800:
+                {
+                    uint32_t serialNumber = 0;
+                    // serial numbers are usually sent as 4-byte BCD (DIF = 0x0C)
+                    if ((dif & 0x0F) == 0x0C) { 
+                        serialNumber = (buf[3] >> 4) * 10000000 + (buf[3] & 0x0F) * 1000000 +
+                                       (buf[2] >> 4) * 100000 + (buf[2] & 0x0F) * 10000 +
+                                       (buf[1] >> 4) * 1000 + (buf[1] & 0x0F) * 100 +
+                                       (buf[0] >> 4) * 10 + (buf[0] & 0x0F);
+                    } else { 
+                        // fallback if the meter sends it as a standard binary integer
+                        serialNumber = uint32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
+                    }
+                    ESP_LOGI(TAG, "Serial Number: %08u", serialNumber);
+                    char str_serial_number[9]; 
+                    snprintf(str_serial_number, sizeof(str_serial_number), "%08u", serialNumber);
+                    if(this->serial_number_sensor_) this->serial_number_sensor_->publish_state(str_serial_number);
+                    break;
+                }
+
+            case 0xfd17:
+                {
+                    // This should be the correct byte order the way I understand the M-Bus and Qalcosonic W1 documentation.
+                    // I don't have any errors on my meter, so I can't test it.
+                    // The byte order should correspond to the four error digits on the meter's display.
+                    char str_error[12]; 
+                    snprintf(str_error, sizeof(str_error), "%02X %02X %02X %02X", buf[0], buf[1], buf[2], buf[3]);
+                    ESP_LOGI(TAG, "Error Flags Raw: %s", str_error);
+                    if(this->error_flags_raw_) this->error_flags_raw_->publish_state(str_error);
+
+                    if(this->error_reconfiguration_warning_) this->error_reconfiguration_warning_->publish_state(buf[0] & (1 << 1));
+                    if(this->error_no_consumption_) this->error_no_consumption_->publish_state(buf[0] & (1 << 2));
+                    if(this->error_damage_meter_housing_) this->error_damage_meter_housing_->publish_state(buf[0] & (1 << 3));
+                    if(this->error_calculator_hardware_failure_) this->error_calculator_hardware_failure_->publish_state(buf[0] & (1 << 4));
+
+                    if(this->error_leakage_) this->error_leakage_->publish_state(buf[1] & (1 << 1));
+                    if(this->error_burst_) this->error_burst_->publish_state(buf[1] & (1 << 2));
+                    if(this->error_optical_communication_) this->error_optical_communication_->publish_state(buf[1] & (1 << 3));
+                    if(this->error_low_battery_) this->error_low_battery_->publish_state(buf[1] & (1 << 4));
+
+                    if(this->error_software_failure_) this->error_software_failure_->publish_state(buf[2] & (1 << 3));
+                    if(this->error_hardware_failure_) this->error_hardware_failure_->publish_state(buf[2] & (1 << 4));
+
+                    if(this->error_no_signal_) this->error_no_signal_->publish_state(buf[3] & (1 << 1));
+                    if(this->error_reverse_flow_) this->error_reverse_flow_->publish_state(buf[3] & (1 << 2));
+                    if(this->error_flow_rate_) this->error_flow_rate_->publish_state(buf[3] & (1 << 3));
+                    if(this->error_freeze_alert_) this->error_freeze_alert_->publish_state(buf[3] & (1 << 4));
+                    break;
+                }
+
+            case 0x2400:
+                {
+                    uint32_t operatingTimeSec = uint32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
+                    ESP_LOGI(TAG, "Operating Time: %u seconds (%.1f days)", operatingTimeSec, operatingTimeSec / 86400.0f);
+                    if(this->operating_time_sensor_) this->operating_time_sensor_->publish_state(operatingTimeSec);
+                    break;
+                }
+
+            case 0x2000:
+                {
+                    uint32_t onTimeSec = uint32_t(buf[3] << 24 | buf[2] << 16 | buf[1] << 8 | buf[0]);
+                    ESP_LOGI(TAG, "On Time: %u seconds (%.1f days)", onTimeSec, onTimeSec / 86400.0f);
+                    if(this->on_time_sensor_) this->on_time_sensor_->publish_state(onTimeSec);
+                    break;
+                }
         }
 
         buf += data_size;
     }
-    
-    this->raw_data_sensor_->publish_state(getFormattedHexString("", responseLength, readBuffer).c_str());
+
+    if(this->raw_data_sensor_) this->raw_data_sensor_->publish_state(getFormattedHexString("", responseLength, readBuffer).c_str());
 }
 
 void QalcosonicNfc::publishSensorsAsFailed() {
-    this->water_usage_sensor_->publish_state(NAN);
-    this->water_flow_sensor_->publish_state(NAN);
-    this->water_temperature_sensor_->publish_state(NAN);
-    this->battery_level_sensor_->publish_state(NAN);
-    //this->raw_data_sensor_->publish_state(NAN);
+    if(this->water_usage_sensor_) this->water_usage_sensor_->publish_state(NAN);
+    if(this->water_usage_positive_sensor_) this->water_usage_positive_sensor_->publish_state(NAN);
+    if(this->water_usage_negative_sensor_) this->water_usage_negative_sensor_->publish_state(NAN);
+    if(this->water_flow_sensor_) this->water_flow_sensor_->publish_state(NAN);
+    if(this->water_temperature_sensor_) this->water_temperature_sensor_->publish_state(NAN);
+    if(this->external_temperature_sensor_) this->external_temperature_sensor_->publish_state(NAN);
+    if(this->battery_level_sensor_) this->battery_level_sensor_->publish_state(NAN);
+    if(this->operating_time_sensor_) this->operating_time_sensor_->publish_state(NAN);
+    if(this->on_time_sensor_) this->on_time_sensor_->publish_state(NAN);
+    if(this->raw_data_sensor_) this->raw_data_sensor_->publish_state("");
+    if(this->serial_number_sensor_) this->serial_number_sensor_->publish_state("");
+    if(this->error_flags_raw_) this->error_flags_raw_->publish_state("");
+    if(this->error_reconfiguration_warning_) this->error_reconfiguration_warning_->publish_state(false);
+    if(this->error_no_consumption_) this->error_no_consumption_->publish_state(false);
+    if(this->error_damage_meter_housing_) this->error_damage_meter_housing_->publish_state(false);
+    if(this->error_calculator_hardware_failure_) this->error_calculator_hardware_failure_->publish_state(false);
+    if(this->error_leakage_) this->error_leakage_->publish_state(false);
+    if(this->error_burst_) this->error_burst_->publish_state(false);
+    if(this->error_optical_communication_) this->error_optical_communication_->publish_state(false);
+    if(this->error_low_battery_) this->error_low_battery_->publish_state(false);
+    if(this->error_software_failure_) this->error_software_failure_->publish_state(false);
+    if(this->error_hardware_failure_) this->error_hardware_failure_->publish_state(false);
+    if(this->error_no_signal_) this->error_no_signal_->publish_state(false);
+    if(this->error_reverse_flow_) this->error_reverse_flow_->publish_state(false);
+    if(this->error_flow_rate_) this->error_flow_rate_->publish_state(false);
+    if(this->error_freeze_alert_) this->error_freeze_alert_->publish_state(false);
+
     this->status_set_error();
+}
+
+void QalcosonicNfc::handleReadoutFailed() {
+    this->errorFlag = true;
+    this->errorCount++;
+    ESP_LOGD(TAG, "Readout failed. Consecutive errors: %u", this->errorCount);
+    if(this->consecutive_errors_sensor_) this->consecutive_errors_sensor_->publish_state(this->errorCount);
+    if (this->consecutive_errors_limit_ > 0 && this->errorCount >= this->consecutive_errors_limit_) {
+        this->publishSensorsAsFailed();
+    }
 }
 
 bool QalcosonicNfc::validateMbusFrame() {
